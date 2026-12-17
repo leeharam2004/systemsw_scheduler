@@ -242,18 +242,22 @@ static int higher_prio(int a, int b)
     return a < b;   //a의id가 더 작으면 1
 }
 
-static void release_tasks(void)
+static void release_tasks(void) //tick이 돌면 실행되는 함수
 {
     /* [과제 3] EDF: 여기를 수정 */
-    for (int id = 1; id <= num_task; id++) {
+    for (int id = 1; id <= num_task; id++) {// (tick은 current task만 만지지만 이건 모든 task(0빼고))
         tcb_t *t = &tcb[id];
         if (t->state == T_NONE || tick_count % t->period != 0) continue;
-        if (t->state == T_WAITING) {
-            t->state  = T_READY;
+        //끝난 task거나 아직 주기가 안 돈건 여기서 건들지 않음
+        if (t->state == T_WAITING) { // 끝나서 wait_next_period에서 waiting된 task 주기가 돌면
+            t->state  = T_READY; //한번더 돌림
             t->remain = t->exec_ticks;
-        } else if (t->remain == 0) {
+        } else if (t->remain == 0) { // 아직 돌고있으면 여기까지 내려오고
             t->pending = 1;
-        } else {
+            //다 돌았으면(주기와 딱 맞게 돌았으면) pending이 켜짐
+            //다음 실행시(현재 코드에서는 같은 tick에 바로 실행됨(finishing이 1이므로))
+            //task_body -> wait_next_line -> wait_next_period -> if(t->pending)으로 들어감
+        } else { //이게 아니면 아직 끝나지 않았는데 주기가 돌았으므로 deadline miss임
             t->miss++;
             log_line("TASK ", id, " DEADLINE MISS-MISS-MISS-MISS-MISS-MISS-MISS", (int)t->miss);
         }
@@ -284,11 +288,15 @@ static int tick(void)
     if (cur != 0 && tcb[cur].remain > 0 && --tcb[cur].remain == 0) //이 if문 조건이 충족되지 않더라도 --tcb.remain은 돌아감!!!!
         finishing = 1;
     release_tasks();
+    //remain이 0일 경우 tcb->pending, finishing이 켜짐
+    //현재 task은 tick과 동일한 머신 타이머 기반이므로,
+    //remain이 0이 됐다는 것은 task를 실행했을때 바로 used == exec_ticks가 충족되어 task end된다는 의미
+    //따라서 task가 항상 바로 종료되므로 1)task miss가 안 뜨고 2)trap_handler에서 무조건 현재 task 실행
 
     int col = (int)tick_count - 1;
     if (col > X_MAX)
-        scroll_left(0, num_task * TASK_PITCH);
-    draw_column(col, prev_owner, cur);
+        scroll_left(0, num_task * TASK_PITCH); //self-explanatory
+    draw_column(col, prev_owner, cur); //prev랑 cur가 바뀌었으면 바뀌는 그림, 아니면 한 픽셀씩
     prev_owner = cur;
 
     return finishing;
@@ -300,7 +308,7 @@ unsigned int trap_handler(unsigned int sp)
     asm volatile("csrr %0, mcause" : "=r"(mcause));
 
     if (mcause == (MCAUSE_INT | IRQ_TIMER)) {       //timer일때 여기로 가는거 알아보기!!
-        if (tick()) return sp;  //남은게 1이면 무조건 현재 task 실행(왜???)
+        if (tick()) return sp;  //남은게 1이면 무조건 현재 task 실행(왜???->tick() 참고)
     } else if (mcause == (MCAUSE_INT | IRQ_MSWI)) { //SWI일때 -> 항상 다른 task로 넘어감
         *mswi_ptr = 0;
     } else {                                        //모르는 trap로 가면 busy wait로 stall시킴
@@ -329,20 +337,31 @@ static void yield(void) //SWI 켜고 대기(busy wait) - 따라서 trap_entry ->
 void wait_next_period(void)
 {
     asm volatile("csrci mstatus, 0x8" ::: "memory");
+    //임계 구역 진입(context switch가 일어날수 없도록 전역 MIE를 끔)
     tcb_t *t = &tcb[current_task];
     if (t->pending) {
+        // pending일 경우 이미 tick_count % t->period == 0임
+        // 따라서 waiting으로 변경했을 시 다음 tick에선 !=0이므로 release_tasks에서 READY로 변경할 수 없음
+        // 현재 task가 계속 돌아가는 상태이므로(READY변경은 어짜피 trap_handler에서 하는게 올바른 동작)
+        // 여기서는 READY로 변경하지 않음
+        // 그리고 pending을 끄고 다시 remain을 exec_tasks로 변경
+        // (pending이 0이라면 yield -> 프로그램 돌다가 tick -> release_tasks에서 하는 일을 여기서 함)
         t->pending = 0;
         t->remain  = t->exec_ticks;
-    } else {
+    } else { // 아님말고(그냥 waiting처리만 하면 주기 돌때 앞서 말한 경로로 reset됨)
         t->state = T_WAITING;
     }
     asm volatile("csrsi mstatus, 0x8" ::: "memory");
-    yield();
+    yield(); //임계 구역 해제 및 yield
 }
 
 void task_exit(void)
 {
     put_str("task_exit called\n");
+    //현재 코드에서는 task_exit이 안 불린다는 증명을 위해 삼입함
+    //task exit은 어떤 이유에서 task가 끝났을때만 return으로 불림
+    //T_NONE인 task은 스케줄러가 실행하지 않음. 모든 task가 NONE일때, 프로그램은 영원히 wait함.
+
     asm volatile("csrci mstatus, 0x8" ::: "memory");
     tcb[current_task].state = T_NONE;
     asm volatile("csrsi mstatus, 0x8" ::: "memory");
@@ -350,7 +369,7 @@ void task_exit(void)
     for (;;) ;
 }
 
-void hex_step(int id)
+void hex_step(int id) //현재 id번째 7세그먼트 디스플레이 한칸 움직이는 코드
 {
     static unsigned int  hex_shadow;
     static unsigned char pos[MAX_TASK + 1];
@@ -372,7 +391,7 @@ void task_body(int id, unsigned int exec_ticks)
         unsigned int used = 0;
 
         log_line("TASK ", id, " START", -1);
-        hex_step(id);
+        hex_step(id); //7세그먼트 디스플레이 1픽셀 움직임
 
         while (used < exec_ticks) {
             unsigned int now = tick_count;
@@ -383,6 +402,11 @@ void task_body(int id, unsigned int exec_ticks)
         }
 
         log_line("TASK ", id, " END", -1);
+        //task가 끝나면
+        //보통 tick == 1(fininshing이 1), 주기와 실행시간이 같다면 tcb->pending == 1인 상태로
+        //trap_handler에서 pick_task 없이 바로 task_body가 실행됨
+        //이전 실행에 비해 timer가 1 증가했으므로 while문 1회만에 used == exec_ticks가 되어 반복문 빠져나옴
+        //이 상태로(주기와 실행시간이 같다면 tcb->pending == 1) wait_next_period 들어감
         wait_next_period();
     }
 }
