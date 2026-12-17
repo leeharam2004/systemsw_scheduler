@@ -256,7 +256,7 @@ static void release_tasks(void) //tick이 돌면 실행되는 함수
             t->pending = 1;
             //다 돌았으면(주기와 딱 맞게 돌았으면) pending이 켜짐
             //다음 실행시(현재 코드에서는 같은 tick에 바로 실행됨(finishing이 1이므로))
-            //task_body -> wait_next_line -> wait_next_period -> if(t->pending)으로 들어감
+            //task_body -> wait_next_period -> if(t->pending)으로 들어감
         } else { //이게 아니면 아직 끝나지 않았는데 주기가 돌았으므로 deadline miss임
             t->miss++;
             log_line("TASK ", id, " DEADLINE MISS-MISS-MISS-MISS-MISS-MISS-MISS", (int)t->miss);
@@ -285,13 +285,14 @@ static int tick(void)
     *timer_ptr = 0;
     tick_count++;
 
-    if (cur != 0 && tcb[cur].remain > 0 && --tcb[cur].remain == 0) //이 if문 조건이 충족되지 않더라도 --tcb.remain은 돌아감!!!!
+    if (cur != 0 && tcb[cur].remain > 0 && --tcb[cur].remain == 0) //이 if문 조건이 충족되지 않더라도(앞 두 조건이 참이면) --tcb.remain은 돌아감!!!!
         finishing = 1;
     release_tasks();
-    //remain이 0일 경우 tcb->pending, finishing이 켜짐
+    //remain이 0일 경우 finishing,
+    //이거 + 주기 돌았을경우 tcb->pending이 켜짐(task miss가 안 뜸)
     //현재 task은 tick과 동일한 머신 타이머 기반이므로,
     //remain이 0이 됐다는 것은 task를 실행했을때 바로 used == exec_ticks가 충족되어 task end된다는 의미
-    //따라서 task가 항상 바로 종료되므로 1)task miss가 안 뜨고 2)trap_handler에서 무조건 현재 task 실행
+    //따라서 task가 항상 바로 종료되므로 trap_handler에서 무조건 현재 task 실행
 
     int col = (int)tick_count - 1;
     if (col > X_MAX)
@@ -309,7 +310,7 @@ unsigned int trap_handler(unsigned int sp)
 
     if (mcause == (MCAUSE_INT | IRQ_TIMER)) {       //timer일때 여기로 가는거 알아보기!!
         if (tick()) return sp;  //남은게 1이면 무조건 현재 task 실행(왜???->tick() 참고)
-    } else if (mcause == (MCAUSE_INT | IRQ_MSWI)) { //SWI일때 -> 항상 다른 task로 넘어감
+    } else if (mcause == (MCAUSE_INT | IRQ_MSWI)) { //SWI일때 -> 항상 pick_task 부름
         *mswi_ptr = 0;
     } else {                                        //모르는 trap로 가면 busy wait로 stall시킴
         put_str("TRAP !!!");
@@ -403,7 +404,7 @@ void task_body(int id, unsigned int exec_ticks)
 
         log_line("TASK ", id, " END", -1);
         //task가 끝나면
-        //보통 tick == 1(fininshing이 1), 주기와 실행시간이 같다면 tcb->pending == 1인 상태로
+        //보통 tick == 1(fininshing이 1), 주기와 완료시간이 같다면 tcb->pending == 1인 상태로
         //trap_handler에서 pick_task 없이 바로 task_body가 실행됨
         //이전 실행에 비해 timer가 1 증가했으므로 while문 1회만에 used == exec_ticks가 되어 반복문 빠져나옴
         //이 상태로(주기와 실행시간이 같다면 tcb->pending == 1) wait_next_period 들어감
@@ -457,7 +458,7 @@ int create_task(void (*func)(int, unsigned int), unsigned int period_ticks, unsi
     put_str(" CREATED period="); put_dec(period_ticks);
     put_str(" ticks, exec=");    put_dec(t->exec_ticks);
     put_str(" ticks\n");
-    return id;  //s0가지고 놀지않는이상 리턴값 안쓰임
+    return id;  //a0가지고 놀지않는이상 리턴값 안쓰임
 }
 
 void start_scheduler(void)
@@ -472,9 +473,11 @@ void start_scheduler(void)
 
     asm volatile("csrw mtvec, %0" :: "r"(trap_entry));
     //mtvec: 인터럽트시 CPU가 실행하는 함수: trap_entry
-    //이거때문에 trap_entry align 2(8바이트, 주소 0xXXXXXXX0)이 중요하다네요
+    //이거때문에 trap_entry align 2(4바이트)이 중요하다네요
+    //주소 끝이 0이 아니라 2진수로 …00, 즉 16진수로 끝자리가 0, 4, 8, C 중 하나
+    //mtvec의 하위 2비트가 MODE 필드라서 그 2비트가 0이어야 Direct 모드
 
-    *mswi_ptr = 0;  //SW 인터럽트 주소 초기화
+    *mswi_ptr = 0;  //MSWI 레지스터의 비트 0(MSIP, 소프트웨어 인터럽트 대기 비트)을 0으로 지움
 
     //여기서부터 인터벌 타이머
     *(timer_ptr + 1) = 0x8;                                 //STOP
@@ -483,7 +486,7 @@ void start_scheduler(void)
     *(timer_ptr + 3) = ((TICK_PERIOD - 1) >> 16) & 0xFFFF;  //타이머 upper bit
     *(timer_ptr + 1) = 0x7;                                 //ITO(인터럽트 허용)|CONT|START
 
-    //이 시점으로부터 타이머 인터럽트가 켜짐 (타이머 mcause: 상위 1, 하위 16(0x80000016))
+    //이 시점으로부터 타이머 인터럽트가 켜짐 (타이머 mcause: 상위 1, 하위 16(0x80000010))
 
     asm volatile("csrs mie, %0" :: "r"((1 << IRQ_TIMER) | (1 << IRQ_MSWI)));    //'s': SET CSR(OR)
     //원래 mie(machine interrupt enable?)에다가 타이머, SWI 추가
