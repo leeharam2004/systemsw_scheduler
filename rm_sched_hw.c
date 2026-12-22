@@ -244,6 +244,7 @@ static int higher_prio(int a, int b)
 
 static void release_tasks(void) //tick이 돌면 실행되는 함수
 {
+    put_str("\nrelease_tasks\n");
     /* [과제 3] EDF: 여기를 수정 */
     for (int id = 1; id <= num_task; id++) {// (tick은 current task만 만지지만 이건 모든 task(0빼고))
         tcb_t *t = &tcb[id];
@@ -266,6 +267,7 @@ static void release_tasks(void) //tick이 돌면 실행되는 함수
 
 static int pick_task(void)
 {
+    put_str("\npick_task\n");
     int best = 0;
     for (int id = 1; id <= num_task; id++) {
         if (tcb[id].state != T_READY && tcb[id].state != T_RUNNING) continue;
@@ -278,6 +280,8 @@ static int pick_task(void)
 
 static int tick(void)
 {
+    
+    put_str("\ntick\n");
     static int prev_owner = -1;
     int cur = current_task;
     int finishing = 0;
@@ -305,8 +309,17 @@ static int tick(void)
 
 unsigned int trap_handler(unsigned int sp)
 {
+    
+    put_str("\ntrap_handler\n");
     unsigned int mcause;
     asm volatile("csrr %0, mcause" : "=r"(mcause));
+
+    unsigned int mstatus;
+    asm volatile("csrr %0, mstatus" : "=r"(mstatus));
+    if(!(mstatus & 0x8)) {
+        put_str("toldya!!!!!!!!!!\n");
+        for(;;) ;
+    }
 
     if (mcause == (MCAUSE_INT | IRQ_TIMER)) {       //timer일때 여기로 가는거 알아보기!!
         if (tick()) return sp;  //남은게 1이면 무조건 현재 task 실행(왜???->tick() 참고)
@@ -331,12 +344,14 @@ unsigned int trap_handler(unsigned int sp)
 
 static void yield(void) //SWI 켜고 대기(busy wait) - 따라서 trap_entry -> trap handler로 감(현294줄)
 {
+    put_str("\nyield\n");
     *mswi_ptr = 1;
     while (*mswi_ptr & 1) ;
 }
 
 void wait_next_period(void)
 {
+    put_str("\nwait_next_period\n");
     asm volatile("csrci mstatus, 0x8" ::: "memory");
     //임계 구역 진입(context switch가 일어날수 없도록 전역 MIE를 끔)
     tcb_t *t = &tcb[current_task];
@@ -358,8 +373,8 @@ void wait_next_period(void)
 
 void task_exit(void)
 {
-    put_str("task_exit called\n");
-    //현재 코드에서는 task_exit이 안 불린다는 증명을 위해 삼입함
+    put_str("\ntask_exit\n");
+    //현재 코드에서는 task_exit이 안 불린다는 확인을 위해 삼입함
     //task exit은 어떤 이유에서 task가 끝났을때만 return으로 불림
     //T_NONE인 task은 스케줄러가 실행하지 않음. 모든 task가 NONE일때, 프로그램은 영원히 wait함.
 
@@ -367,26 +382,37 @@ void task_exit(void)
     tcb[current_task].state = T_NONE;
     asm volatile("csrsi mstatus, 0x8" ::: "memory");
     yield();
-    for (;;) ;
+        for (;;) ;
 }
 
 void hex_step(int id) //현재 id번째 7세그먼트 디스플레이 한칸 움직이는 코드
 {
     static unsigned int  hex_shadow;
     static unsigned char pos[MAX_TASK + 1];
-    if (id < 1 || id > 4) return;
+    if (id < 1 || id > 4) return; //ID 4까지만(현재 주소로 액세스 가능한 세그먼트가 4개)
 
-    int shift = (id - 1) * 8;
+    int shift = (id - 1) * 8; //원 주소로부터 8만큼씩 offset
+
     unsigned int mie;
-    asm volatile("csrrci %0, mstatus, 0x8" : "=r"(mie) : : "memory");
+    asm volatile("csrrci %0, mstatus, 0x8" : "=r"(mie) : : "memory"); //0x8(MIE 전역변수 끄면서 기존 MIE값 변수에 저장)
+
     hex_shadow = (hex_shadow & ~(0xFFu << shift)) | ((1u << pos[id]) << shift);
-    *(volatile unsigned int *)HEX3_0_BASE = hex_shadow;
+    // 1. shift 만큼 비트쉬프트를 통해 원하는 ID의 자리로 이동
+    // 2. ~(0xFFu << shift)): int중 현재 자리의 모든 비트를 끄고, 다른 자리의 모든 비트를 켬
+    //    이와 hex_shadow와의 and를 통해 현재 자리에 켜져있던 세그먼트를 모두 끔
+    // 3. ((1u << pos[id]): 1을 현재 pos만큼 비트쉬프트하여 현재 pos 세그먼트 비트를 켬
+    *(volatile unsigned int *)HEX3_0_BASE = hex_shadow; // 값 업데이트
+
     if (mie & 0x8) asm volatile("csrsi mstatus, 0x8" : : : "memory");
-    pos[id] = (pos[id] + 1) % 6;
+    //기존에 MIE 켜져있었으면 MIE 켜진 상태, 아니면 꺼진 상태로 복원
+    //MIE가 켜져있다고 가정하지 않고, 상태 저장 후 복원
+
+    pos[id] = (pos[id] + 1) % 6; // 0~5(바깥쪽 6개 세그먼트) 순환
 }
 
 void task_body(int id, unsigned int exec_ticks)
 {
+    put_str("\nstart of task_body\n");
     for (;;) {
         unsigned int seen = tick_count;
         unsigned int used = 0;
@@ -425,6 +451,7 @@ void task_body(int id, unsigned int exec_ticks)
 
 int create_task(void (*func)(int, unsigned int), unsigned int period_ticks, unsigned int exec_cycles)
 {
+    put_str("\ncreate_task\n");
     if (func == 0 || period_ticks == 0 || exec_cycles == 0) return 0;
     if (num_task >= MAX_TASK || scheduler_started) return 0;
 
@@ -432,7 +459,7 @@ int create_task(void (*func)(int, unsigned int), unsigned int period_ticks, unsi
     tcb_t *t = &tcb[id];        //id 0은 생성하지 않음, 1부터 task에 할당
     t->period = period_ticks;   //주기
     t->exec   = exec_cycles;    //실제실행사이클
-    t->exec_ticks = (exec_cycles + TICK_PERIOD - 1) / TICK_PERIOD;  //???? period 단위로 변환한다는건 알겠는데
+    t->exec_ticks = (exec_cycles + TICK_PERIOD - 1) / TICK_PERIOD;  //period 단위로 변경 + ceiling 함수
     t->remain = t->exec_ticks;
     t->pending = 0;             //bool
     t->state  = T_READY;        //ready로 초기화됨
@@ -463,6 +490,7 @@ int create_task(void (*func)(int, unsigned int), unsigned int period_ticks, unsi
 
 void start_scheduler(void)
 {
+    put_str("\nstart_scheduler\n");
     //init(안 만든 0번 task로)
     //근데 0번 task 실제로 초기화는 하지 않음..?
     scheduler_started = 1;
@@ -498,6 +526,7 @@ void start_scheduler(void)
 
 int main(void)
 {
+    put_str("\nmain\n");
     clear_screen();
 
     put_str("RTOS SCHEDULER\n");
@@ -512,6 +541,116 @@ int main(void)
     put_str("SCHEDULER START\n");
     start_scheduler();
 
+    put_str("\ntask0?\n");
     for (;;)
         ;
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+/*
+main                                                                                                
+RTOS SCHEDULER                                                                                      
+TICK_PERIOD = 20000000 counts                                                                       
+                                                                                                    
+create_task                                                                                         
+TASK 1 CREATED period=80 ticks, exec=20 ticks
+
+create_task                                                                                         
+TASK 2 CREATED period=40 ticks, exec=8 ticks                                                        
+                                                                                                    
+create_task                                                                                         
+TASK 3 CREATED period=20 ticks, exec=3 ticks                                                        
+                                                                                                    
+create_task                                                                                         
+TASK 4 CREATED period=10 ticks, exec=1 ticks             
+                                           
+SCHEDULER START                                                                                     
+                                                                                                    
+start_scheduler                                                                                     
+                                                                                                    
+yi                                                                                               
+                                                                                                    
+trap_handler 	                                                                            
+                                                                                                    
+tick                                                                                                
+                                                                                                    
+release_tasks                                                                                       
+                                                                                                    
+pick_task                                                                                           
+[0001] CONTEXT SWITCH TO 4                                                                          
+                                                                                                    
+start of task_body                                                                                  
+[0001] TASK 4 START       
+                                                                          
+trap_handler                                                                                        
+                                                                                                    
+tick                                                                                                
+                                                                                                    
+release_tasks                                                                                       
+[0002] TASK 4 END               
+
+wait_next_period                                                                                    
+                                                                                                    
+yield                                                                                               
+                                                                                                    
+trap_handler                                                                                        
+pick_task                                                                                           
+[0002] CONTEXT SWITCH TO 3                                                                          
+                                                                                                    
+start of task_body                                                                                  
+[0002] TASK 3 START                                                                                 
+                                                                                                    
+trap_handler                                                                                        
+                                                                                                    
+tick   
+*/
